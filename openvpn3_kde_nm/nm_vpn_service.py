@@ -219,7 +219,7 @@ def open_user_browser(url: str, target_uid: int = 1000) -> None:
             run_kwargs["group"] = pw.pw_gid
 
         proc = subprocess.run(
-            ["systemd-run", "--user", "--collect", "-p", "KillMode=none", "xdg-open", url],
+            ["systemd-run", "--user", "--collect", "-p", "KillMode=process", "xdg-open", url],
             env=env,
             capture_output=True,
             text=True,

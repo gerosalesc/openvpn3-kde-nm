@@ -2,8 +2,10 @@
 
 import datetime
 import os
+import shlex
 import subprocess
 import sys
+import tempfile
 import webbrowser
 from pathlib import Path
 from typing import Dict, Optional, Set
@@ -27,6 +29,27 @@ from openvpn3_kde_nm.config_sync import (  # noqa: E402
 
 LOG_FILE = Path("/tmp/openvpn3-kde-nm.log")
 NM_SERVICE_NAME_FILE = Path("/usr/lib/NetworkManager/VPN/nm-openvpn-service.name")
+
+DESKTOP_ENV_KEYS = (
+    "DESKTOP_SESSION",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XAUTHORITY",
+    "XDG_CURRENT_DESKTOP",
+    "XDG_SESSION_DESKTOP",
+    "XDG_SESSION_TYPE",
+    "XDG_DATA_DIRS",
+    "XDG_CONFIG_DIRS",
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "KDE_FULL_SESSION",
+    "KDE_SESSION_VERSION",
+    "KDE_SESSION_UID",
+    "KDE_APPLICATIONS_AS_SCOPE",
+    "QT_QPA_PLATFORM",
+    "BROWSER",
+    "PATH",
+)
 
 
 def log_msg(msg: str) -> None:
@@ -71,6 +94,114 @@ def send_kde_notification(title: str, body: str, icon: str = "network-vpn") -> N
             )
         except Exception:
             pass
+
+
+def _get_desktop_env() -> Dict[str, str]:
+    """Return environment merged with live desktop session variables from systemd --user."""
+    env = os.environ.copy()
+
+    try:
+        sbus = dbus.SessionBus()
+        systemd_obj = sbus.get_object("org.freedesktop.systemd1", "/org/freedesktop/systemd1")
+        props = dbus.Interface(systemd_obj, "org.freedesktop.DBus.Properties")
+        raw_env = props.Get("org.freedesktop.systemd1.Manager", "Environment")
+        for entry in raw_env:
+            entry_str = str(entry)
+            if "=" in entry_str:
+                key, val = entry_str.split("=", 1)
+                if key in DESKTOP_ENV_KEYS and val:
+                    env[key] = val
+        return env
+    except Exception:
+        pass
+
+    try:
+        proc = subprocess.run(
+            ["systemctl", "--user", "show-environment"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=2,
+        )
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                if "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                if key not in DESKTOP_ENV_KEYS or not val:
+                    continue
+                try:
+                    parts = shlex.split(val)
+                    parsed_val = parts[0] if len(parts) == 1 else val
+                except ValueError:
+                    parsed_val = val
+                if parsed_val:
+                    env[key] = parsed_val
+    except Exception:
+        pass
+
+    return env
+
+
+def open_browser_url(url: str) -> bool:
+    """Open a WebAuth URL using refreshed desktop env, xdg-open, portal OpenURI, or webbrowser."""
+    env = _get_desktop_env()
+    has_display = bool(env.get("DISPLAY") or env.get("WAYLAND_DISPLAY"))
+
+    if has_display:
+        try:
+            with tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace") as err_file:
+                proc = subprocess.Popen(
+                    ["xdg-open", url],
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=err_file,
+                    start_new_session=True,
+                )
+                try:
+                    rc = proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    log_msg("Launched WebAuth URL via xdg-open (process still running)")
+                    return True
+
+                if rc == 0:
+                    log_msg("Launched WebAuth URL via xdg-open")
+                    return True
+
+                err_file.seek(0)
+                err_text = err_file.read().strip()
+                log_msg(f"xdg-open exited with code {rc}: {err_text or '(no stderr)'}")
+        except OSError as exc:
+            log_msg(f"xdg-open launch failed: {exc}")
+    else:
+        log_msg("No DISPLAY or WAYLAND_DISPLAY available; skipping xdg-open and trying portal OpenURI")
+
+    try:
+        sbus = dbus.SessionBus()
+        portal_obj = sbus.get_object(
+            "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop"
+        )
+        open_uri = portal_obj.get_dbus_method("OpenURI", "org.freedesktop.portal.OpenURI")
+        open_uri("", url, dbus.Dictionary({}, signature="sv"))
+        log_msg("Launched WebAuth URL via org.freedesktop.portal.OpenURI")
+        return True
+    except Exception as exc:
+        log_msg(f"Portal OpenURI failed: {exc}")
+
+    if has_display:
+        for key in DESKTOP_ENV_KEYS:
+            if key in env and env[key]:
+                os.environ[key] = env[key]
+        try:
+            if webbrowser.open_new(url):
+                log_msg("Launched WebAuth URL via webbrowser fallback")
+                return True
+        except Exception as exc:
+            log_msg(f"webbrowser fallback failed: {exc}")
+
+    log_msg("Failed to open WebAuth URL automatically; copy the URL from the notification")
+    return False
 
 
 class MonitoredSession:
@@ -141,14 +272,7 @@ class MonitoredSession:
                     f"OpenVPN 3 Authentication: {self.config_name}",
                     f"Opening browser for SSO login:\n{message}",
                 )
-                try:
-                    subprocess.Popen(
-                        ["xdg-open", message],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
-                except Exception:
-                    webbrowser.open_new(message)
+                open_browser_url(message)
         elif maj == StatusMajor.CONNECTION and min_st == StatusMinor.CONN_CONNECTED:
             if not self._connected_notified:
                 self._connected_notified = True

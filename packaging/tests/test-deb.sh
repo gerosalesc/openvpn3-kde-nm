@@ -82,7 +82,7 @@ test "$(readlink -f "$ORIG_PROG_PATH")" = "/usr/libexec/nm-openvpn3-service"
 test -f "${ORIG_PROG_PATH}.openvpn2"
 test "$(dpkg-divert --listpackage "$ORIG_NAME_FILE")" = "openvpn3-kde-nm"
 test "$(dpkg-divert --listpackage "$ORIG_PROG_PATH")" = "openvpn3-kde-nm"
-test -L /etc/systemd/user/default.target.wants/openvpn3-kde-sync.service
+test -L /etc/systemd/user/graphical-session.target.wants/openvpn3-kde-sync.service
 
 echo "[4/6] Simulating upstream network-manager-openvpn upgrade (dpkg-divert + trigger survival)..."
 apt-get install -y -qq --reinstall --no-install-recommends network-manager-openvpn
@@ -101,6 +101,6 @@ test -z "$(dpkg-divert --listpackage "$ORIG_PROG_PATH")"
 test ! -L "$ORIG_PROG_PATH"
 test "$(sha256sum "$ORIG_NAME_FILE" | awk '{print $1}')" = "$ORIG_NAME_SHA"
 test "$(sha256sum "$ORIG_PROG_PATH" | awk '{print $1}')" = "$ORIG_PROG_SHA"
-test ! -e /etc/systemd/user/default.target.wants/openvpn3-kde-sync.service
+test ! -e /etc/systemd/user/graphical-session.target.wants/openvpn3-kde-sync.service
 
 echo "=== PASS: All .deb verification checks succeeded on ${PRETTY_NAME:-$ID $VERSION_ID} ==="

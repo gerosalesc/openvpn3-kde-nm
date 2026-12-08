@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.1] - 2026-12-08
+
+### Fixed
+- **Automatic WebAuth Browser Launching on KDE Login (`openvpn3-kde-sync.service`, `session_watcher.py`)**:
+  - Bound `openvpn3-kde-sync.service` to `graphical-session.target` (`WantedBy=graphical-session.target`, `PartOf=graphical-session.target`, `After=graphical-session-pre.target dbus.service`, `KillMode=process`) across all unit templates (`systemd/`, `openvpn3_kde_nm/data/`, `packaging/common/`) so the daemon starts after Plasma exports `DISPLAY`, `XAUTHORITY`, and `XDG_CURRENT_DESKTOP` instead of starting early under `default.target`.
+  - Updated `session_watcher.py` with `_get_desktop_env()` and `open_browser_url()` to refresh live graphical session environment variables from `org.freedesktop.systemd1` (with `systemctl --user show-environment` fallback), inspect and log `xdg-open` errors, and automatically fall back to `org.freedesktop.portal.OpenURI` and `webbrowser.open_new`.
+  - Updated `installer.py` and `packaging/common/nm-hook.sh` to use `systemctl reenable` so upgrades cleanly remove stale `default.target.wants/openvpn3-kde-sync.service` symlinks and enable under `graphical-session.target.wants/`, and replaced deprecated `KillMode=none` with `KillMode=process` in `nm_vpn_service.py`.
+
 ## [1.2.0] - 2026-11-25
 
 ### Added

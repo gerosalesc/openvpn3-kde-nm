@@ -56,7 +56,7 @@ test -L "$ORIG_PROG_PATH"
 test "$(readlink -f "$ORIG_PROG_PATH")" = "/usr/lib/nm-openvpn3-service"
 test -f /var/lib/openvpn3-kde-nm/backups/nm-openvpn-service.name.openvpn2
 test -f /var/lib/openvpn3-kde-nm/backups/nm-openvpn-service.openvpn2
-test -L /etc/systemd/user/default.target.wants/openvpn3-kde-sync.service
+test -L /etc/systemd/user/graphical-session.target.wants/openvpn3-kde-sync.service
 
 echo "[4/5] Simulating upstream networkmanager-openvpn upgrade (pacman ALPM hook survival)..."
 pacman -S --noconfirm networkmanager-openvpn
@@ -69,7 +69,7 @@ pacman -R --noconfirm openvpn3-kde-nm
 test ! -L "$ORIG_PROG_PATH"
 test "$(sha256sum "$ORIG_NAME_FILE" | awk '{print $1}')" = "$ORIG_NAME_SHA"
 test "$(sha256sum "$ORIG_PROG_PATH" | awk '{print $1}')" = "$ORIG_PROG_SHA"
-test ! -e /etc/systemd/user/default.target.wants/openvpn3-kde-sync.service
+test ! -e /etc/systemd/user/graphical-session.target.wants/openvpn3-kde-sync.service
 test ! -d /var/lib/openvpn3-kde-nm
 
 echo "=== PASS: All Arch Linux package verification checks succeeded ==="

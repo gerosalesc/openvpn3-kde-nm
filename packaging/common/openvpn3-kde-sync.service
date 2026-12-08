@@ -1,13 +1,15 @@
 [Unit]
 Description=OpenVPN 3 KDE Connection Manager Synchronization & WebAuth Service
-After=graphical-session.target dbus.service
+After=graphical-session-pre.target dbus.service
+PartOf=graphical-session.target
 
 [Service]
 Type=simple
 ExecStart=/usr/bin/openvpn3-kde-sync
 Restart=on-failure
 RestartSec=3
+KillMode=process
 Environment=PYTHONUNBUFFERED=1
 
 [Install]
-WantedBy=default.target
+WantedBy=graphical-session.target

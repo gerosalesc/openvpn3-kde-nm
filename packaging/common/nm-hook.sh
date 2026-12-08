@@ -324,7 +324,7 @@ run_user_systemctl() {
 
 enable_user_service() {
     if command -v systemctl >/dev/null 2>&1; then
-        systemctl --global enable "$SERVICE_NAME" >/dev/null 2>&1 || true
+        systemctl --global reenable "$SERVICE_NAME" >/dev/null 2>&1 || true
     fi
     run_user_systemctl restart
 }

@@ -198,7 +198,7 @@ def install_integration(skip_sync: bool = False) -> int:
         if os.geteuid() != 0:
             subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
             subprocess.run(
-                ["systemctl", "--user", "enable", "--now", "openvpn3-kde-sync.service"],
+                ["systemctl", "--user", "reenable", "openvpn3-kde-sync.service"],
                 check=False,
             )
             subprocess.run(
@@ -278,7 +278,7 @@ killall nm-openvpn-service 2>/dev/null || true
     if os.geteuid() != 0:
         subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
         subprocess.run(
-            ["systemctl", "--user", "enable", "--now", "openvpn3-kde-sync.service"],
+            ["systemctl", "--user", "reenable", "openvpn3-kde-sync.service"],
             check=False,
         )
         subprocess.run(
