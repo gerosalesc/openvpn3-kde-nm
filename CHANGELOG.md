@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.2] - 2026-12-10
+
+### Fixed
+- **Extended WebAuth / SSO Login Timeout & Removed `libnm` 60-Second Cutoff (`nm_vpn_service.py`, `config_sync.py`)**:
+  - Replaced the `NM.VpnServicePlugin` subclass in `nm_vpn_service.py` with a direct `Gio.DBus` implementation of `org.freedesktop.NetworkManager.VPN.Plugin` so `libnm`'s hardcoded 60-second `connect_timer` no longer aborts interactive WebAuth / SSO / MFA logins.
+  - Honored per-connection `vpn.timeout` in `OpenVpn3NmPlugin` (with a 15-second plugin grace margin) and increased `DEFAULT_VPN_TIMEOUT` in `config_sync.py` from `180` to `300` seconds (5 minutes).
+  - Updated `upsert_nm_vpn_connection()` to automatically upgrade existing NetworkManager VPN profiles with `vpn.timeout < 300` while preserving any user-configured higher timeout.
+
 ## [1.2.1] - 2026-12-08
 
 ### Fixed

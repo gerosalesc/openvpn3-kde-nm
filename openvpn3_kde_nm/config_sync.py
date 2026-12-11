@@ -29,6 +29,9 @@ from openvpn3_kde_nm.ovpn_parser import (  # noqa: E402
 )
 
 
+DEFAULT_VPN_TIMEOUT = 300  # 5 minutes for interactive WebAuth / SSO / MFA logins
+
+
 def get_state_file(uid: Optional[int] = None) -> Path:
     """Return path to synced_profiles.json tracking synced profiles."""
     return get_config_dir(uid, create=True) / "synced_profiles.json"
@@ -305,14 +308,16 @@ def upsert_nm_vpn_connection(
             existing_conn = conn
             break
 
+    s_vpn_existing = existing_conn.get_setting_vpn() if existing_conn is not None else None
+    current_timeout = int(s_vpn_existing.get_timeout()) if s_vpn_existing is not None else 0
+
     if existing_conn is not None and not force_update:
-        # Check if legacy custom keys exist or vpn.timeout is still 0 (60s default)
-        s_vpn = existing_conn.get_setting_vpn()
-        has_legacy = s_vpn and (
-            s_vpn.get_data_item("openvpn3-profile") is not None
-            or s_vpn.get_data_item("openvpn3-setenv-username") is not None
-            or s_vpn.get_data_item("persist-tun") is not None
-            or s_vpn.get_timeout() == 0
+        # Check if legacy custom keys exist or vpn.timeout is below DEFAULT_VPN_TIMEOUT
+        has_legacy = s_vpn_existing is not None and (
+            s_vpn_existing.get_data_item("openvpn3-profile") is not None
+            or s_vpn_existing.get_data_item("openvpn3-setenv-username") is not None
+            or s_vpn_existing.get_data_item("persist-tun") is not None
+            or current_timeout < DEFAULT_VPN_TIMEOUT
         )
         if not has_legacy:
             return existing_conn.get_uuid()
@@ -325,7 +330,7 @@ def upsert_nm_vpn_connection(
         existing_conn.remove_setting(NM.SettingVpn)
         s_vpn = NM.SettingVpn.new()
         s_vpn.set_property("service-type", "org.freedesktop.NetworkManager.openvpn")
-        s_vpn.set_property("timeout", 180)
+        s_vpn.set_property("timeout", max(current_timeout, DEFAULT_VPN_TIMEOUT))
         for k, v in vpn_data.items():
             s_vpn.add_data_item(k, v)
         existing_conn.add_setting(s_vpn)
@@ -367,7 +372,7 @@ def upsert_nm_vpn_connection(
 
         s_vpn = NM.SettingVpn.new()
         s_vpn.set_property("service-type", "org.freedesktop.NetworkManager.openvpn")
-        s_vpn.set_property("timeout", 180)
+        s_vpn.set_property("timeout", DEFAULT_VPN_TIMEOUT)
         for k, v in vpn_data.items():
             s_vpn.add_data_item(k, v)
         new_conn.add_setting(s_vpn)

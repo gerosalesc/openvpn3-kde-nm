@@ -6,13 +6,14 @@ import json
 import os
 import pwd
 import re
+import signal
 import socket
 import struct
 import subprocess
 import sys
 import traceback
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import dbus
 from dbus.mainloop.glib import DBusGMainLoop
@@ -21,9 +22,10 @@ import openvpn3
 from openvpn3.constants import StatusMajor, StatusMinor
 
 gi.require_version("NM", "1.0")
-from gi.repository import GLib, NM  # noqa: E402
+from gi.repository import Gio, GLib, NM  # noqa: E402
 
 from openvpn3_kde_nm.config_sync import (  # noqa: E402
+    DEFAULT_VPN_TIMEOUT,
     claim_webauth_url,
     ensure_openvpn3_config,
     open_user_dbus_system_bus,
@@ -33,6 +35,75 @@ from openvpn3_kde_nm.ovpn_parser import reconstruct_ovpn_from_nm_vpn_data  # noq
 
 LOG_FILE = Path("/tmp/openvpn3-kde-nm.log")
 ROOT_LOG_FILE = Path("/run/nm-openvpn3-service.log")
+PLUGIN_TIMEOUT_GRACE_SECS = 15
+QUIT_TIMER_SECS = 180
+
+VPN_PLUGIN_INTROSPECTION_XML = """
+<node>
+  <interface name="org.freedesktop.NetworkManager.VPN.Plugin">
+    <method name="Connect">
+      <arg name="connection" type="a{sa{sv}}" direction="in"/>
+    </method>
+    <method name="ConnectInteractive">
+      <arg name="connection" type="a{sa{sv}}" direction="in"/>
+      <arg name="details" type="a{sv}" direction="in"/>
+    </method>
+    <method name="NeedSecrets">
+      <arg name="settings" type="a{sa{sv}}" direction="in"/>
+      <arg name="setting_name" type="s" direction="out"/>
+    </method>
+    <method name="NewSecrets">
+      <arg name="connection" type="a{sa{sv}}" direction="in"/>
+    </method>
+    <method name="Disconnect"/>
+    <method name="SetConfig">
+      <arg name="config" type="a{sv}" direction="in"/>
+    </method>
+    <method name="SetIp4Config">
+      <arg name="config" type="a{sv}" direction="in"/>
+    </method>
+    <method name="SetIp6Config">
+      <arg name="config" type="a{sv}" direction="in"/>
+    </method>
+    <method name="SetFailure">
+      <arg name="reason" type="s" direction="in"/>
+    </method>
+    <property name="State" type="u" access="read"/>
+    <signal name="StateChanged">
+      <arg name="state" type="u"/>
+    </signal>
+    <signal name="SecretsRequired">
+      <arg name="message" type="s"/>
+      <arg name="secrets" type="as"/>
+    </signal>
+    <signal name="Config">
+      <arg name="config" type="a{sv}"/>
+    </signal>
+    <signal name="Ip4Config">
+      <arg name="ip4config" type="a{sv}"/>
+    </signal>
+    <signal name="Ip6Config">
+      <arg name="ip6config" type="a{sv}"/>
+    </signal>
+    <signal name="LoginBanner">
+      <arg name="banner" type="s"/>
+    </signal>
+    <signal name="Failure">
+      <arg name="reason" type="u"/>
+    </signal>
+  </interface>
+</node>
+"""
+
+
+def _variant_dict_to_map(variant: GLib.Variant) -> Dict[str, GLib.Variant]:
+    """Convert a GLib.Variant('a{sv}') into a dict preserving each value's GLib.Variant type."""
+    out: Dict[str, GLib.Variant] = {}
+    for i in range(variant.n_children()):
+        entry = variant.get_child_value(i)
+        key = entry.get_child_value(0).get_string()
+        out[key] = entry.get_child_value(1).get_variant()
+    return out
 
 
 def log_msg(msg: str) -> None:
@@ -244,12 +315,42 @@ def open_user_browser(url: str, target_uid: int = 1000) -> None:
         log_msg(f"Failed to launch browser for WebAuth: {exc}")
 
 
-class OpenVpn3NmPlugin(NM.VpnServicePlugin):
-    """NetworkManager VPN Service Plugin bridging KDE Connection Manager to OpenVPN 3."""
+class OpenVpn3NmPlugin:
+    """
+    NetworkManager VPN Service Plugin bridging KDE Connection Manager to OpenVPN 3.
 
-    def __init__(self, service_name: str, watch_peer: bool = True, target_uid: int = 1000):
-        super().__init__(service_name=service_name, watch_peer=watch_peer)
+    Implemented directly over Gio.DBus instead of subclassing NM.VpnServicePlugin so
+    libnm's hardcoded 60-second connect_timer does not abort interactive WebAuth logins.
+    """
+
+    def __init__(
+        self,
+        service_name: str,
+        watch_peer: bool = True,
+        target_uid: int = 1000,
+        on_quit: Optional[Callable[[], None]] = None,
+    ):
+        self.service_name = service_name
+        self.watch_peer = watch_peer
         self.target_uid = target_uid
+        self._on_quit = on_quit
+
+        self._dbus_conn: Optional[Gio.DBusConnection] = None
+        self._reg_id: int = 0
+        self._state: NM.VpnServiceState = NM.VpnServiceState.INIT
+        self._peer_watch_id: int = 0
+        self._connect_timer_id: Optional[int] = None
+        self._connect_timeout_secs: int = DEFAULT_VPN_TIMEOUT + PLUGIN_TIMEOUT_GRACE_SECS
+        self._quit_timer_id: Optional[int] = None
+        self._quit_emitted: bool = False
+
+        self._got_config: bool = False
+        self._has_ip4: bool = False
+        self._got_ip4: bool = False
+        self._has_ip6: bool = False
+        self._got_ip6: bool = False
+        self._cached_config: Dict[str, GLib.Variant] = {}
+
         self._user_bus: Optional[dbus.SystemBus] = None
         self._sessmgr: Optional[openvpn3.SessionManager] = None
         self._cfgmgr: Optional[openvpn3.ConfigurationManager] = None
@@ -261,6 +362,396 @@ class OpenVpn3NmPlugin(NM.VpnServicePlugin):
         self._disconnecting = False
         self._poll_timer_id: Optional[int] = None
 
+    def init(self, bus: Optional[Gio.DBusConnection] = None) -> None:
+        """Export the VPN.Plugin D-Bus object and claim self.service_name."""
+        self._dbus_conn = bus if bus is not None else Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        node_info = Gio.DBusNodeInfo.new_for_xml(VPN_PLUGIN_INTROSPECTION_XML)
+        iface_info = node_info.lookup_interface(NM.VPN_DBUS_PLUGIN_INTERFACE)
+        if iface_info is None:
+            raise RuntimeError(f"Missing introspection interface {NM.VPN_DBUS_PLUGIN_INTERFACE}")
+
+        self._reg_id = self._dbus_conn.register_object(
+            NM.VPN_DBUS_PLUGIN_PATH,
+            iface_info,
+            self._on_method_call,
+            self._on_get_property,
+            None,
+        )
+        if self._reg_id == 0:
+            raise RuntimeError(f"Failed to register D-Bus object at {NM.VPN_DBUS_PLUGIN_PATH}")
+
+        self._state = NM.VpnServiceState.INIT
+
+        ret = self._dbus_conn.call_sync(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "RequestName",
+            GLib.Variant("(su)", (self.service_name, 0)),
+            GLib.VariantType("(u)"),
+            Gio.DBusCallFlags.NONE,
+            -1,
+            None,
+        )
+        reply_code = ret.unpack()[0]
+        if reply_code not in (1, 4):  # PRIMARY_OWNER or ALREADY_OWNER
+            raise RuntimeError(
+                f"Failed to acquire D-Bus service name '{self.service_name}' (reply={reply_code})"
+            )
+
+    @staticmethod
+    def _resolve_connect_timeout(vpn_timeout: int) -> int:
+        base = vpn_timeout if vpn_timeout > 0 else DEFAULT_VPN_TIMEOUT
+        return base + PLUGIN_TIMEOUT_GRACE_SECS
+
+    def _start_connect_timer(self, timeout_secs: int) -> None:
+        self._stop_connect_timer()
+        self._connect_timeout_secs = timeout_secs
+        self._connect_timer_id = GLib.timeout_add_seconds(
+            timeout_secs, self._on_connect_timer_expired
+        )
+
+    def _stop_connect_timer(self) -> None:
+        if self._connect_timer_id is not None:
+            GLib.source_remove(self._connect_timer_id)
+            self._connect_timer_id = None
+
+    def _on_connect_timer_expired(self) -> bool:
+        self._connect_timer_id = None
+        log_msg(
+            f"Plugin connect timer expired after {self._connect_timeout_secs}s "
+            f"for '{self._profile_name}'; disconnecting"
+        )
+        self._disconnect_internal(emit_failure_if_starting=True)
+        return False
+
+    def _schedule_quit_timer(self) -> None:
+        self._stop_quit_timer()
+        self._quit_timer_id = GLib.timeout_add_seconds(QUIT_TIMER_SECS, self._on_quit_timer_expired)
+
+    def _stop_quit_timer(self) -> None:
+        if self._quit_timer_id is not None:
+            GLib.source_remove(self._quit_timer_id)
+            self._quit_timer_id = None
+
+    def _on_quit_timer_expired(self) -> bool:
+        self._quit_timer_id = None
+        self._emit_quit()
+        return False
+
+    def _emit_quit(self) -> bool:
+        if not self._quit_emitted:
+            self._quit_emitted = True
+            if self._on_quit is not None:
+                self._on_quit()
+        return False
+
+    def _unwatch_peer(self) -> None:
+        if self._peer_watch_id and self._dbus_conn is not None:
+            self._dbus_conn.signal_unsubscribe(self._peer_watch_id)
+            self._peer_watch_id = 0
+
+    def _watch_peer_owner(self, sender: Optional[str]) -> None:
+        self._unwatch_peer()
+        if not sender or self._dbus_conn is None:
+            return
+        self._peer_watch_id = self._dbus_conn.signal_subscribe(
+            "org.freedesktop.DBus",
+            "org.freedesktop.DBus",
+            "NameOwnerChanged",
+            "/org/freedesktop/DBus",
+            sender,
+            Gio.DBusSignalFlags.NONE,
+            self._on_peer_name_owner_changed,
+            None,
+        )
+
+    def _on_peer_name_owner_changed(
+        self,
+        _conn: Gio.DBusConnection,
+        _sender: str,
+        _obj_path: str,
+        _iface: str,
+        _signal_name: str,
+        parameters: GLib.Variant,
+        _user_data: Any,
+    ) -> None:
+        _name, _old_owner, new_owner = parameters.unpack()
+        if not new_owner:
+            log_msg("D-Bus caller vanished; disconnecting VPN plugin")
+            self._disconnect_internal(emit_failure_if_starting=False)
+
+    def _emit_dbus_signal(self, signal_name: str, parameters: GLib.Variant) -> None:
+        if self._dbus_conn is None:
+            return
+        self._dbus_conn.emit_signal(
+            None,
+            NM.VPN_DBUS_PLUGIN_PATH,
+            NM.VPN_DBUS_PLUGIN_INTERFACE,
+            signal_name,
+            parameters,
+        )
+
+    def _set_state(self, state: NM.VpnServiceState) -> None:
+        if self._state == state:
+            return
+        self._state = state
+        self._emit_dbus_signal("StateChanged", GLib.Variant("(u)", (int(state),)))
+        if self._dbus_conn is not None:
+            self._dbus_conn.emit_signal(
+                None,
+                NM.VPN_DBUS_PLUGIN_PATH,
+                "org.freedesktop.DBus.Properties",
+                "PropertiesChanged",
+                GLib.Variant(
+                    "(sa{sv}as)",
+                    (
+                        NM.VPN_DBUS_PLUGIN_INTERFACE,
+                        {"State": GLib.Variant("u", int(state))},
+                        [],
+                    ),
+                ),
+            )
+
+        if state == NM.VpnServiceState.STARTING:
+            self._stop_quit_timer()
+        elif state == NM.VpnServiceState.STARTED:
+            self._stop_connect_timer()
+            self._stop_quit_timer()
+        elif state == NM.VpnServiceState.STOPPED:
+            self._stop_connect_timer()
+            self._unwatch_peer()
+            if self.watch_peer:
+                GLib.idle_add(self._emit_quit)
+            else:
+                self._schedule_quit_timer()
+        else:
+            self._stop_connect_timer()
+            self._stop_quit_timer()
+
+    def _on_get_property(
+        self,
+        _conn: Gio.DBusConnection,
+        _sender: str,
+        _obj_path: str,
+        _iface: str,
+        property_name: str,
+    ) -> Optional[GLib.Variant]:
+        if property_name == "State":
+            return GLib.Variant("u", int(self._state))
+        return None
+
+    def _on_method_call(
+        self,
+        _conn: Gio.DBusConnection,
+        sender: Optional[str],
+        _obj_path: str,
+        _iface: str,
+        method_name: str,
+        parameters: GLib.Variant,
+        invocation: Gio.DBusMethodInvocation,
+    ) -> None:
+        try:
+            if method_name == "NeedSecrets":
+                invocation.return_value(GLib.Variant("(s)", ("",)))
+                return
+
+            if method_name in ("Connect", "ConnectInteractive"):
+                if self._state not in (NM.VpnServiceState.INIT, NM.VpnServiceState.STOPPED):
+                    invocation.return_dbus_error(
+                        "org.freedesktop.NetworkManager.VPN.Error.WrongState",
+                        f"Could not start connection: wrong plugin state {int(self._state)}",
+                    )
+                    return
+
+                conn_dict = parameters.get_child_value(0).unpack()
+                conn_setting = conn_dict.get("connection", {})
+                conn_id = str(conn_setting.get("id", ""))
+                vpn_setting = conn_dict.get("vpn", {})
+                raw_data = vpn_setting.get("data") or {}
+                vpn_data = {str(k): str(v) for k, v in raw_data.items() if v is not None}
+                vpn_timeout = int(vpn_setting.get("timeout", 0) or 0)
+
+                self._got_config = False
+                self._has_ip4 = False
+                self._got_ip4 = False
+                self._has_ip6 = False
+                self._got_ip6 = False
+                self._cached_config = {}
+
+                if self.watch_peer:
+                    self._watch_peer_owner(sender)
+
+                ok = self._initiate_connection(conn_id, vpn_data, vpn_timeout)
+                if not ok:
+                    invocation.return_dbus_error(
+                        "org.freedesktop.NetworkManager.VPN.Error.LaunchFailed",
+                        f"Failed to initiate OpenVPN 3 connection '{conn_id}'",
+                    )
+                    self._set_state(NM.VpnServiceState.STOPPED)
+                    return
+
+                self._set_state(NM.VpnServiceState.STARTING)
+                invocation.return_value(None)
+                self._start_connect_timer(self._resolve_connect_timeout(vpn_timeout))
+                return
+
+            if method_name == "NewSecrets":
+                invocation.return_dbus_error(
+                    "org.freedesktop.NetworkManager.VPN.Error.InteractiveNotSupported",
+                    "Plugin does not use NetworkManager interactive secrets",
+                )
+                return
+
+            if method_name == "Disconnect":
+                if self._state == NM.VpnServiceState.STOPPING:
+                    invocation.return_dbus_error(
+                        "org.freedesktop.NetworkManager.VPN.Error.StoppingInProgress",
+                        "Could not process the request because the VPN connection is already being stopped.",
+                    )
+                    return
+                if self._state == NM.VpnServiceState.STOPPED:
+                    invocation.return_dbus_error(
+                        "org.freedesktop.NetworkManager.VPN.Error.AlreadyStopped",
+                        "Could not process the request because no VPN connection was active.",
+                    )
+                    return
+                self._disconnect_internal(emit_failure_if_starting=False)
+                invocation.return_value(None)
+                return
+
+            if method_name == "SetConfig":
+                self.set_config(_variant_dict_to_map(parameters.get_child_value(0)))
+                invocation.return_value(None)
+                return
+
+            if method_name == "SetIp4Config":
+                self.set_ip4_config(_variant_dict_to_map(parameters.get_child_value(0)))
+                invocation.return_value(None)
+                return
+
+            if method_name == "SetIp6Config":
+                self.set_ip6_config(_variant_dict_to_map(parameters.get_child_value(0)))
+                invocation.return_value(None)
+                return
+
+            if method_name == "SetFailure":
+                self.failure(NM.VpnPluginFailure.BAD_IP_CONFIG)
+                invocation.return_value(None)
+                return
+
+            invocation.return_dbus_error(
+                "org.freedesktop.DBus.Error.UnknownMethod",
+                f"Unknown method: {method_name}",
+            )
+        except Exception as exc:
+            log_msg(f"Unhandled error in D-Bus method {method_name}: {exc}\n{traceback.format_exc()}")
+            invocation.return_dbus_error(
+                "org.freedesktop.NetworkManager.VPN.Error.General",
+                str(exc),
+            )
+
+    def _maybe_mark_started(self) -> None:
+        if self._has_ip4 == self._got_ip4 and self._has_ip6 == self._got_ip6:
+            self._set_state(NM.VpnServiceState.STARTED)
+
+    def set_config(self, config: Dict[str, GLib.Variant] | GLib.Variant) -> None:
+        """Emit generic VPN configuration and cache fields copied into IPv4 config."""
+        cfg_map = _variant_dict_to_map(config) if isinstance(config, GLib.Variant) else dict(config)
+        self._got_config = True
+
+        if NM.VPN_PLUGIN_CONFIG_HAS_IP4 in cfg_map:
+            self._has_ip4 = bool(cfg_map[NM.VPN_PLUGIN_CONFIG_HAS_IP4].get_boolean())
+        if NM.VPN_PLUGIN_CONFIG_HAS_IP6 in cfg_map:
+            self._has_ip6 = bool(cfg_map[NM.VPN_PLUGIN_CONFIG_HAS_IP6].get_boolean())
+
+        for key in (
+            NM.VPN_PLUGIN_CONFIG_BANNER,
+            NM.VPN_PLUGIN_CONFIG_TUNDEV,
+            NM.VPN_PLUGIN_CONFIG_EXT_GATEWAY,
+            NM.VPN_PLUGIN_CONFIG_MTU,
+        ):
+            if key in cfg_map:
+                self._cached_config[key] = cfg_map[key]
+
+        self._emit_dbus_signal("Config", GLib.Variant("(a{sv})", (cfg_map,)))
+        self._maybe_mark_started()
+
+    def set_ip4_config(self, ip4_config: Dict[str, GLib.Variant] | GLib.Variant) -> None:
+        """Emit IPv4 VPN configuration (merging cached generic fields) and mark STARTED."""
+        ip4_map = (
+            _variant_dict_to_map(ip4_config)
+            if isinstance(ip4_config, GLib.Variant)
+            else dict(ip4_config)
+        )
+        self._got_ip4 = True
+        if not self._got_config:
+            self._has_ip4 = True
+
+        combined = dict(ip4_map)
+        for key, val in self._cached_config.items():
+            combined.setdefault(key, val)
+
+        self._emit_dbus_signal("Ip4Config", GLib.Variant("(a{sv})", (combined,)))
+        self._maybe_mark_started()
+
+    def set_ip6_config(self, ip6_config: Dict[str, GLib.Variant] | GLib.Variant) -> None:
+        """Emit IPv6 VPN configuration and mark STARTED when all expected configs arrive."""
+        ip6_map = (
+            _variant_dict_to_map(ip6_config)
+            if isinstance(ip6_config, GLib.Variant)
+            else dict(ip6_config)
+        )
+        self._got_ip6 = True
+        self._emit_dbus_signal("Ip6Config", GLib.Variant("(a{sv})", (ip6_map,)))
+        self._maybe_mark_started()
+
+    def failure(self, reason: NM.VpnPluginFailure) -> None:
+        """Emit Failure signal and disconnect the active VPN session."""
+        self._emit_dbus_signal("Failure", GLib.Variant("(u)", (int(reason),)))
+        self._disconnect_internal(emit_failure_if_starting=False)
+
+    def disconnect(self) -> None:
+        """Disconnect internally when the OpenVPN 3 session ends."""
+        self._disconnect_internal(emit_failure_if_starting=True)
+
+    def _disconnect_internal(self, emit_failure_if_starting: bool) -> None:
+        self._stop_connect_timer()
+        if self._state in (NM.VpnServiceState.STOPPING, NM.VpnServiceState.STOPPED):
+            return
+        if self._state == NM.VpnServiceState.INIT:
+            self._set_state(NM.VpnServiceState.STOPPED)
+            return
+        if self._state == NM.VpnServiceState.STARTING and emit_failure_if_starting:
+            self._emit_dbus_signal(
+                "Failure", GLib.Variant("(u)", (int(NM.VpnPluginFailure.CONNECT_FAILED),))
+            )
+
+        self._set_state(NM.VpnServiceState.STOPPING)
+        try:
+            self.do_disconnect()
+        finally:
+            self._set_state(NM.VpnServiceState.STOPPED)
+
+    def shutdown(self) -> None:
+        """Stop all timers, disconnect any active session, and unregister from D-Bus."""
+        self._stop_connect_timer()
+        self._stop_quit_timer()
+        self._stop_status_poll()
+
+        if self._state in (NM.VpnServiceState.STARTING, NM.VpnServiceState.STARTED):
+            self._disconnect_internal(emit_failure_if_starting=False)
+
+        self._unwatch_peer()
+        if self._dbus_conn is not None:
+            if self._reg_id:
+                self._dbus_conn.unregister_object(self._reg_id)
+                self._reg_id = 0
+            try:
+                self._dbus_conn.flush_sync(None)
+            except Exception:
+                pass
+
     def _ensure_dbus(self) -> None:
         if self._user_bus is None:
             DBusGMainLoop(set_as_default=True)
@@ -268,28 +759,20 @@ class OpenVpn3NmPlugin(NM.VpnServicePlugin):
             self._sessmgr = openvpn3.SessionManager(self._user_bus)
             self._cfgmgr = openvpn3.ConfigurationManager(self._user_bus)
 
-    def do_connect(self, connection: NM.Connection) -> bool:
-        return self._initiate_connection(connection)
-
-    def do_connect_interactive(self, connection: NM.Connection, details: GLib.Variant) -> bool:
-        return self._initiate_connection(connection)
-
-    def _initiate_connection(self, connection: NM.Connection) -> bool:
-        conn_id = connection.get_id()
-        s_vpn = connection.get_setting_vpn()
-        vpn_data: Dict[str, str] = {}
-        if s_vpn:
-            for k in s_vpn.get_data_keys():
-                val = s_vpn.get_data_item(k)
-                if val is not None:
-                    vpn_data[k] = val
-
+    def _initiate_connection(
+        self, conn_id: str, vpn_data: Dict[str, str], vpn_timeout: int = 0
+    ) -> bool:
         self._vpn_data = vpn_data
         self._profile_name = vpn_data.get("openvpn3-profile") or conn_id
         self._connected_reported = False
         self._disconnecting = False
 
-        log_msg(f"Connect requested from KDE/NetworkManager for '{conn_id}' (profile='{self._profile_name}')")
+        effective_timeout = self._resolve_connect_timeout(vpn_timeout)
+        log_msg(
+            f"Connect requested from KDE/NetworkManager for '{conn_id}' "
+            f"(profile='{self._profile_name}', nm_timeout={vpn_timeout}s, "
+            f"plugin_timeout={effective_timeout}s)"
+        )
         GLib.idle_add(self._async_start_openvpn3, conn_id, vpn_data)
         return True
 
@@ -570,20 +1053,30 @@ def main() -> int:
 
     log_msg(f"Starting OpenVpn3NmPlugin (bus_name={args.bus_name}, persist={args.persist}, uid={os.getuid()})")
 
+    loop = GLib.MainLoop()
     plugin = OpenVpn3NmPlugin(
         service_name=args.bus_name,
         watch_peer=not args.persist,
         target_uid=1000,
+        on_quit=loop.quit,
     )
-    plugin.init(None)
+    plugin.init()
 
-    loop = GLib.MainLoop()
-    plugin.connect("quit", lambda _p: loop.quit())
+    def _on_unix_signal() -> bool:
+        log_msg(f"Received termination signal (bus_name={args.bus_name})")
+        plugin.shutdown()
+        loop.quit()
+        return False
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, _on_unix_signal)
 
     try:
         loop.run()
     except KeyboardInterrupt:
         pass
+    finally:
+        plugin.shutdown()
     log_msg(f"Exiting OpenVpn3NmPlugin (bus_name={args.bus_name})")
     return 0
 
