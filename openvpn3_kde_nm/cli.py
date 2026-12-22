@@ -166,20 +166,15 @@ def cmd_logs(args: argparse.Namespace) -> int:
     if not log_files:
         print(f"No log files found yet ({ROOT_LOG_FILE}, {LOG_FILE}).")
         return 0
+    cmd = ["tail", "-n", str(args.lines)]
     if args.follow:
-        try:
-            subprocess.run(["tail", "-n", str(args.lines), "-f", *log_files], check=False)
-        except KeyboardInterrupt:
-            pass
+        cmd.append("-f")
+    try:
+        return subprocess.run([*cmd, *log_files], check=False).returncode
+    except KeyboardInterrupt:
+        if not args.follow:
+            raise
         return 0
-    proc = subprocess.run(
-        ["tail", "-n", str(args.lines), *log_files],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    sys.stdout.write(proc.stdout)
-    return 0
 
 
 def cmd_import(args: argparse.Namespace) -> int:
